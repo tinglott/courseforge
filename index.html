@@ -49,7 +49,7 @@ input:focus,textarea:focus,select:focus{box-shadow:0 0 0 3px rgba(232,93,38,.2);
 .preview pre{background:var(--bg2);padding:14px;border-radius:8px;overflow-x:auto;margin:10px 0}
 .preview pre code{background:none;padding:0}
 .preview blockquote{border-left:3px solid var(--accent);padding-left:14px;color:var(--text2);margin:10px 0;font-style:italic}
-.preview p{margin-bottom:10px}.preview ul,.preview ol{margin-left:20px;margin-bottom:10px}
+.preview p{margin-bottom:10px}.preview ul,.preview ol{margin-left:20px;margin-bottom:10px}.preview table{width:100%;border-collapse:collapse;margin:12px 0;font-size:.95em}.preview th,.preview td{border:1px solid var(--border);padding:8px 10px;text-align:left;vertical-align:top}.preview th{background:var(--bg2);font-weight:700}
 
 .vtog{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
 .vtog button{padding:8px 14px;font-size:13px;font-weight:500;background:var(--card);color:var(--muted);transition:.15s}
@@ -94,8 +94,8 @@ input:focus,textarea:focus,select:focus{box-shadow:0 0 0 3px rgba(232,93,38,.2);
 /* Presentation */
 .pres-overlay{position:fixed;inset:0;background:#000;z-index:400;display:none;flex-direction:column}
 .pres-overlay.open{display:flex}
-.pres-slide{flex:1;display:flex;align-items:center;justify-content:center;padding:40px;overflow-y:auto}
-.pres-card{background:var(--page);width:100%;max-width:960px;min-height:60vh;border-radius:12px;padding:60px 64px;box-shadow:0 8px 40px rgba(0,0,0,.3);font-size:18px;line-height:1.9;animation:slideIn .35s}
+.pres-slide{flex:1;display:flex;align-items:flex-start;justify-content:center;padding:40px;overflow-y:auto}
+.pres-card{background:var(--page);width:100%;max-width:960px;margin:auto;min-height:60vh;border-radius:12px;padding:60px 64px;box-shadow:0 8px 40px rgba(0,0,0,.3);font-size:18px;line-height:1.9;animation:slideIn .35s}
 .pres-card .preview{border:none;box-shadow:none;padding:0;background:transparent;max-width:none;font-size:18px}
 .pres-foot{display:flex;align-items:center;justify-content:center;gap:20px;padding:16px;background:rgba(255,255,255,.05)}
 .pres-foot button{background:rgba(255,255,255,.15);color:#fff;padding:8px 20px;border-radius:8px;font-size:14px;font-weight:600;transition:.15s}
@@ -1958,6 +1958,20 @@ function cfExtractText(file,pasted){
 }
 
 /* ── Deterministic structuring (pure — no AI, no invention) ── */
+/* Heading depth for document import. cfHeadingOf answers "is this a heading,
+   and what is its title?"; this answers "how deep is it?" so ### sub-headings
+   nest as lessons inside their ## module instead of becoming top-level
+   sections of their own. Markdown # / ## are levels 1 / 2; ### is level 3.
+   The plain-text patterns cfHeadingOf also recognises (Chapter/Module/Unit/
+   Part lines, numbered lines, ALL-CAPS lines) are section-level by design:
+   level 2. */
+function cfHeadingLevel(line,nextBlank,prevBlank){
+  var t=String(line||"").trim();
+  if(!t)return 0;
+  var m=t.match(/^(#{1,3})\s+\S/);
+  if(m)return m[1].length;
+  return cfHeadingOf(line,nextBlank,prevBlank)?2:0;
+}
 function cfHeadingOf(line,nextBlank,prevBlank){
   var t=String(line||"").trim();
   if(!t)return null;
@@ -1984,7 +1998,7 @@ function cfSuggestTitle(text,fallback){
   }
   return fallback||"Imported Course";
 }
-function cfChunkPages(paras,maxWords){
+function cfChunkPages(paras,maxWords,firstTitle){
   maxWords=maxWords||450;
   var pages=[];var cur=[];var words=0;
   paras.forEach(function(p){
@@ -1994,9 +2008,14 @@ function cfChunkPages(paras,maxWords){
   });
   if(cur.length)pages.push(cur);
   return pages.map(function(ps,i){
-    var first=String(ps[0]||"").replace(/^#{1,6}\s+/,"").replace(/[*_`]/g,"").trim();
-    var title=first.split(/\s+/).slice(0,7).join(" ");
-    if(title.length>60)title=title.slice(0,57)+"…";
+    var title;
+    if(i===0&&firstTitle){title=firstTitle}
+    else{
+      var first=String(ps[0]||"").replace(/^#{1,6}\s+/,"").replace(/^\s*([-*+]|\d+[.)])\s+/,"").replace(/[*_`]/g,"").trim();
+      if(first.charAt(0)==="|")first=first.replace(/\|/g," ").replace(/\s+/g," ").trim();
+      title=first.split(/\s+/).slice(0,7).join(" ");
+      if(title.length>60)title=title.slice(0,57)+"…";
+    }
     return {title:title||("Part "+(i+1)),content:ps.join("\n\n")};
   });
 }
@@ -2011,23 +2030,52 @@ function cfStructureText(text,title){
     var cand=lines[firstIdx].trim().replace(/^#{1,6}\s+/,"").replace(/^\d{1,2}[.)]\s+/,"");
     if(cand===courseTitle)lines.splice(firstIdx,1);
   }
-  var chapters=[];var cur={title:"Introduction",paras:[],buf:[]};
-  var flushPara=function(){if(cur.buf.length){cur.paras.push(cur.buf.join(" ").trim());cur.buf=[]}};
+  var chapters=[];var cur={title:"Introduction",groups:[{title:null,paras:[],buf:[]}]};
+  var grp=function(){return cur.groups[cur.groups.length-1]};
+  var flushPara=function(){var g=grp();if(g.buf.length){g.paras.push(g.buf.join(" ").trim());g.buf=[]}};
+  var blockKind=null,blockLines=[];
+  var flushBlock=function(){if(blockLines.length){grp().paras.push(blockLines.join("\n"));blockLines=[];blockKind=null}};
+  var blockKindOf=function(line){
+    if(/^\s*\|/.test(line))return "table";
+    if(/^\s*[-*+]\s+/.test(line)||/^\s*\d+[.)]\s+/.test(line))return "list";
+    if(/^\s*>\s?/.test(line))return "quote";
+    return null;
+  };
   for(var li=0;li<lines.length;li++){
     var line=lines[li];
     var nextBlank=(li+1>=lines.length)||!lines[li+1].trim();
     var prevBlank=(li===0)||!lines[li-1].trim();
-    var h=cfHeadingOf(line,nextBlank,prevBlank);
-    if(h){flushPara();chapters.push(cur);cur={title:h,paras:[],buf:[]};continue}
-    if(!line.trim()){flushPara();continue}
-    cur.buf.push(line.trim());
+    var lv=cfHeadingLevel(line,nextBlank,prevBlank);
+    if(lv>0){
+      var h=cfHeadingOf(line,nextBlank,prevBlank);
+      flushBlock();flushPara();
+      if(lv<=2){chapters.push(cur);cur={title:h,groups:[{title:null,paras:[],buf:[]}]}}
+      else{cur.groups.push({title:h,paras:[],buf:[]})}
+      continue;
+    }
+    if(!line.trim()){flushBlock();flushPara();continue}
+    var bk=blockKindOf(line);
+    if(bk){
+      if(blockKind&&blockKind!==bk)flushBlock();
+      if(!blockKind){flushPara();blockKind=bk}
+      blockLines.push(line.trim());
+      continue;
+    }
+    flushBlock();
+    grp().buf.push(line.trim());
   }
-  flushPara();chapters.push(cur);
-  chapters=chapters.filter(function(c){return c.paras.length>0});
-  if(!chapters.length)chapters=[{title:"Introduction",paras:[]}];
+  flushBlock();flushPara();chapters.push(cur);
+  chapters=chapters.filter(function(c){
+    return c.groups.some(function(g){return g.paras.length>0});
+  });
+  if(!chapters.length)chapters=[{title:"Introduction",groups:[{title:null,paras:[],buf:[]}]}];
   var sections=[];var truncated=false;
   chapters.forEach(function(ch){
-    var pages=cfChunkPages(ch.paras);
+    var pages=[];
+    ch.groups.forEach(function(g){
+      if(!g.paras.length)return;
+      cfChunkPages(g.paras,450,g.title).forEach(function(pg){pages.push(pg)});
+    });
     sections.push({id:uid(),title:ch.title,pages:pages.map(function(pg){pg.id=uid();pg.notes="";pg.imageUrl="";pg.quiz=[];return pg})});
   });
   if(sections.length>25){
@@ -3016,6 +3064,9 @@ function cfDocsCss(accent){
   ".cf-docs-quiz{border:1px solid #E8DED0;border-radius:8px;padding:12px 16px;margin:14px 0;background:#FFFDF9}"+
   ".cf-docs-answer{color:#1E7A34}"+
   "@media (max-width:760px){.cf-docs-wrap{display:block}.cf-docs-nav{width:auto;border-right:none;border-bottom:1px solid #E8DED0}.cf-docs-main{padding:20px}}"+
+  ".cf-docs-main table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}"+
+  ".cf-docs-main th,.cf-docs-main td{border:1px solid #E8DED0;padding:7px 10px;text-align:left;vertical-align:top}"+
+  ".cf-docs-main th{background:#FBF7F1}"+
   "@media print{.cf-docs-nav,.cf-docs-printbtn,.cf-docs-flipbook{display:none}.cf-docs-main{max-width:none;padding:0}.cf-print-lesson{page-break-inside:avoid}h1,h2{page-break-after:avoid}}";
 }
 function cfDocsHeadingIds(html){
@@ -5878,6 +5929,10 @@ function vxZipStore(files){
 
 /* ── Markdown-lite: small honest renderer used by print views and exports
       (self-contained; also serialized into standalone/SCORM exports). ── */
+/* NESTING FIX (Dec 7, 2026): GFM pipe tables render as real <table>s.
+   A table is a run of lines starting with "|": header row, delimiter row
+   (|---|---| with optional : alignment), then body rows. Without a valid
+   delimiter row the lines fall back to plain paragraphs, as before. */
 function vxMdLite(txt){
   if(!txt)return"";
   function ie(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")}
@@ -5889,6 +5944,26 @@ function vxMdLite(txt){
     s=s.replace(/\[([^\]]+)\]\(([^)]+)\)/g,'<a href="$2">$1</a>');
     return s;
   }
+  function mdTable(rows){
+    if(rows.length<2)return null;
+    function cells(row){
+      var r=String(row||"").trim();
+      if(r.charAt(0)==="|")r=r.slice(1);
+      if(r.length&&r.charAt(r.length-1)==="|")r=r.slice(0,-1);
+      return r.split("|").map(function(c){return c.trim()});
+    }
+    var head=cells(rows[0]);
+    var delim=cells(rows[1]);
+    if(!delim.length||delim.some(function(c){return !/^:?-+:?$/.test(c)}))return null;
+    var h="<table><thead><tr>"+head.map(function(c){return "<th>"+inl(c)+"</th>"}).join("")+"</tr></thead><tbody>";
+    for(var r=2;r<rows.length;r++){
+      var cs=cells(rows[r]);
+      h+="<tr>";
+      for(var c=0;c<head.length;c++)h+="<td>"+inl(cs[c]||"")+"</td>";
+      h+="</tr>";
+    }
+    return h+"</tbody></table>";
+  }
   var lines=String(txt).split(/\r?\n/),out=[],i=0;
   while(i<lines.length){
     var ln=lines[i];
@@ -5898,8 +5973,9 @@ function vxMdLite(txt){
     else if(/^\s*[-*+]\s+/.test(ln)){var items=[];while(i<lines.length&&/^\s*[-*+]\s+/.test(lines[i])){items.push("<li>"+inl(lines[i].replace(/^\s*[-*+]\s+/,""))+"</li>");i++}out.push("<ul>"+items.join("")+"</ul>")}
     else if(/^\s*\d+[.)]\s+/.test(ln)){var oitems=[];while(i<lines.length&&/^\s*\d+[.)]\s+/.test(lines[i])){oitems.push("<li>"+inl(lines[i].replace(/^\s*\d+[.)]\s+/,""))+"</li>");i++}out.push("<ol>"+oitems.join("")+"</ol>")}
     else if(/^\s*>\s?/.test(ln)){var qs=[];while(i<lines.length&&/^\s*>\s?/.test(lines[i])){qs.push(inl(lines[i].replace(/^\s*>\s?/,"")));i++}out.push("<blockquote>"+qs.join("<br>")+"</blockquote>")}
+    else if(/^\s*\|/.test(ln)){var trows=[];while(i<lines.length&&/^\s*\|/.test(lines[i])){trows.push(lines[i]);i++}var tbl=mdTable(trows);if(tbl){out.push(tbl)}else{trows.forEach(function(r){out.push("<p>"+inl(r.trim())+"</p>")})}}
     else if(ln.trim()===""){i++}
-    else{var ps=[];while(i<lines.length&&lines[i].trim()!==""&&!/^(#{1,6})\s/.test(lines[i])&&!/^\s*[-*+]\s+/.test(lines[i])&&!/^\s*\d+[.)]\s+/.test(lines[i])&&!/^\s*>/.test(lines[i])){ps.push(inl(lines[i]));i++}out.push("<p>"+ps.join("<br>")+"</p>")}
+    else{var ps=[];while(i<lines.length&&lines[i].trim()!==""&&!/^(#{1,6})\s/.test(lines[i])&&!/^\s*[-*+]\s+/.test(lines[i])&&!/^\s*\d+[.)]\s+/.test(lines[i])&&!/^\s*>/.test(lines[i])&&!/^\s*\|/.test(lines[i])){ps.push(inl(lines[i]));i++}out.push("<p>"+ps.join("<br>")+"</p>")}
   }
   return out.join("\n");
 }
@@ -6277,6 +6353,7 @@ var VX_PLAYER_CSS="*{box-sizing:border-box}body{font-family:system-ui,-apple-sys
 "#main{flex:1;padding:28px;max-width:900px;margin:0 auto;width:100%}"+
 ".card{background:#fff;border:1px solid #E0D8CE;border-radius:12px;padding:28px;line-height:1.75;box-shadow:0 2px 12px rgba(28,23,20,.06)}"+
 ".card h1{color:var(--acc,#E85D26);font-size:26px}.card h2{font-size:20px}.card h3{font-size:16px}"+
+".card table{width:100%;border-collapse:collapse;margin:14px 0;font-size:15px}.card th,.card td{border:1px solid #E0D8CE;padding:8px 10px;text-align:left;vertical-align:top}.card th{background:#F7F2EA}"+
 ".nav{display:flex;justify-content:space-between;margin-top:18px}"+
 "button{cursor:pointer;border:1px solid #E0D8CE;background:#fff;border-radius:8px;padding:9px 16px;font:inherit;font-size:14px}"+
 "button.acc{background:var(--acc,#E85D26);color:#fff;border-color:var(--acc,#E85D26);font-weight:600}"+
@@ -8574,6 +8651,7 @@ var DF_PLAYER_CSS = "*{box-sizing:border-box}" +
   ".df-leaf{position:absolute;inset:0;overflow-y:auto;background:#fdfcf7;color:#1c2436;border-radius:6px;box-shadow:0 14px 44px rgba(0,0,0,.55);padding:34px 38px;backface-visibility:hidden;transition:transform .7s cubic-bezier(.4,.1,.2,1);transform-origin:left center;line-height:1.75;font-size:1em}" +
   ".df-leaf.flipped{transform:rotateY(-180deg)}.df-leaf::before{content:\"\";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,rgba(10,14,26,.14),transparent 9%)}" +
   ".df-leaf h1{font-size:1.65em;line-height:1.25;color:#0a0e1a;margin:.2em 0 .5em}.df-leaf h2{font-size:1.3em;color:#14213f}.df-leaf h3{font-size:1.12em}.df-leaf a{color:#2050a0}.df-leaf img{max-width:100%;border-radius:8px}" +
+  ".df-leaf table{width:100%;border-collapse:collapse;margin:14px 0;font-size:.95em}.df-leaf th,.df-leaf td{border:1px solid #cfc9b8;padding:8px 10px;text-align:left;vertical-align:top}.df-leaf th{background:#f3ecd9}" +
   ".df-kicker{font-size:.72em;text-transform:uppercase;letter-spacing:2.5px;color:#9a7b2d;font-weight:700}.df-pageno{margin-top:22px;text-align:center;font-size:.8em;color:#8a8fa3}" +
   ".df-panelbox{border:1px solid #ddd5c2;background:#fffdf4;border-radius:10px;padding:14px 16px;margin-top:16px}.df-panelbox h4{margin:0 0 8px;font-size:1em}" +
   ".df-opt{display:block;width:100%;text-align:left;margin:6px 0;padding:10px 12px;background:#fff;color:#1c2436;border:1px solid #cfc9b8}.df-opt.right{border-color:#27ae60;background:rgba(39,174,96,.13)}.df-opt.wrong{border-color:#e74c3c;background:rgba(231,76,60,.1)}" +
@@ -9435,7 +9513,7 @@ _featureData.push({ cat: "Classroom Board (v-next)", items: [
 
 /* ── Features page entries for document import + PowerPoint ── */
 _featureData.push({ cat: "Document Import & PowerPoint (new)", items: [
-  { icon: "fa-file-import", name: "Import a Document into a Course", desc: "Upload a PDF, Word (.docx), text or Markdown file — or paste text — and CourseForge builds a real course from it: chapters from the document's own headings, lessons quoted word-for-word from the source, chunked into pages. Nothing is invented. With your AI key connected, it also writes one quiz per chapter — and a question is kept only when its supporting quote is found in the document; the rest are dropped and counted for you. Without a key you still get the full course, lessons only.", action: "Import a Document", fn: "closeFeatures();goHome();setTimeout(cfImportOpen,300)" },
+  { icon: "fa-file-import", name: "Import a Document into a Course", desc: "Upload a PDF, Word (.docx), text or Markdown file — or paste text — and CourseForge builds a real course from it: chapters from the document's own headings, lessons quoted word-for-word from the source, chunked into pages. Nothing is invented. With your AI key connected, it also writes one quiz per chapter — and a question is kept only when its supporting quote is found in the document; the rest are dropped and counted for you. Without a key you still get the full course, lessons only. Headings nest: ### sub-headings become lessons inside their ## module, and Markdown tables render as real tables.", action: "Import a Document", fn: "closeFeatures();goHome();setTimeout(cfImportOpen,300)" },
   { icon: "fa-file-powerpoint", name: "Export PowerPoint (.pptx)", desc: "Export any course as a native, editable PowerPoint deck: title slide, section dividers, one slide per lesson page (with images where they could be fetched), and a quiz slide per quiz page with the correct answers marked. Opens in PowerPoint, Keynote, LibreOffice and Google Slides. Built with the MIT-licensed PptxGenJS library, which ships beside the app — no server, no account.", action: "Open a Course to Export", fn: "closeFeatures();goHome()" }
 ] });
 
